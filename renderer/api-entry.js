@@ -81,6 +81,10 @@ function render(markdown, baseDir) {
   const safeHtml = DOMPurify.sanitize(rawHtml, {
     ADD_ATTR: ['align', 'target', 'rel', 'id', 'start', 'colspan', 'rowspan'],
     ADD_TAGS: ['details', 'summary'],
+    /* 문서가 data-md-path · data-file-path 같은 속성을 직접 써 넣으면 아래의
+       경로 검사를 건너뛰고 renderer.js 의 링크 처리로 바로 간다. 필요한
+       data-* 는 모두 sanitize 뒤에 우리가 붙이므로 문서의 것은 받지 않는다. */
+    ALLOW_DATA_ATTR: false,
   });
 
   const doc = new DOMParser().parseFromString(`<div id="__root">${safeHtml}</div>`, 'text/html');
