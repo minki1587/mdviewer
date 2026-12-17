@@ -1365,7 +1365,7 @@ docEl.addEventListener('click', (e) => {
   }
   if (a.dataset.external) return void api.openExternal(a.dataset.external);
   if (a.dataset.mdPath)   return void api.openPath(a.dataset.mdPath);   // 새 탭으로
-  if (a.dataset.filePath) return void api.openLocal(a.dataset.filePath);
+  if (a.dataset.filePath) return void api.openLocal(a.dataset.filePath, a.dataset.fileBase);
 });
 
 /* ============================================================= 드래그 & 드롭 */

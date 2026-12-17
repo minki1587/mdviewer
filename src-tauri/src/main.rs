@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod default_app;
+mod local_access;
 
 use std::collections::HashMap;
 use std::fs;
@@ -17,7 +18,9 @@ use std::time::{Duration, SystemTime};
 use serde_json::{json, Value};
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+use local_access::DocDirs;
 
 const MD_EXTS: [&str; 6] = ["md", "markdown", "mdown", "mkd", "mdtext", "mdtxt"];
 
@@ -85,6 +88,7 @@ fn emit_open(app: &AppHandle, paths: Vec<String>) {
     for p in paths {
         match read_doc(&p) {
             Ok(doc) => {
+                app.state::<DocDirs>().remember_doc(&p);
                 let _ = app.emit("tab:open", doc);
             }
             Err(err) => {
@@ -136,8 +140,10 @@ fn ready(app: AppHandle, state: State<AppState>) {
 }
 
 #[tauri::command]
-fn read_file(path: String) -> Option<Value> {
-    read_doc(&path).ok()
+fn read_file(app: AppHandle, path: String) -> Option<Value> {
+    let doc = read_doc(&path).ok()?;
+    app.state::<DocDirs>().remember_doc(&path);
+    Some(doc)
 }
 
 #[tauri::command]
@@ -216,7 +222,10 @@ async fn save_file(
     };
 
     match write_doc(&state, &target, &text) {
-        Ok(v) => Ok(v),
+        Ok(v) => {
+            app.state::<DocDirs>().remember_doc(&target);
+            Ok(v)
+        }
         Err(err) => {
             let _ = app.emit("app:error", json!({
                 "title": "저장하지 못했습니다",
@@ -240,7 +249,10 @@ async fn save_file_as(
     };
 
     match write_doc(&state, &target, &text) {
-        Ok(v) => Ok(v),
+        Ok(v) => {
+            app.state::<DocDirs>().remember_doc(&target);
+            Ok(v)
+        }
         Err(err) => {
             let _ = app.emit("app:error", json!({
                 "title": "저장하지 못했습니다",
@@ -355,10 +367,33 @@ fn open_external(app: AppHandle, url: String) {
     }
 }
 
+/// 문서 안 링크가 가리키는 파일을 기본 프로그램으로 연다.
+/// 문서는 남이 만든 것일 수 있으므로 링크가 있던 문서의 폴더 안, 안전한 형식일
+/// 때만 열고, 열기 전에 사용자에게 묻는다 (src/local_access.rs).
 #[tauri::command]
-fn open_local(app: AppHandle, path: String) {
-    use tauri_plugin_opener::OpenerExt;
-    let _ = app.opener().open_path(path, None::<&str>);
+async fn open_local(app: AppHandle, path: String, base: String) {
+    let target = match local_access::check_open(&app.state::<DocDirs>(), &path, &base) {
+        Ok(t) => local_access::display_path(&t),
+        Err(reason) => {
+            let _ = app.emit("app:error", json!({
+                "title": "이 링크는 열 수 없습니다",
+                "detail": format!("{}\n\n{}", path, reason),
+            }));
+            return;
+        }
+    };
+
+    let confirmed = app
+        .dialog()
+        .message(format!("문서의 링크가 다음 파일을 열려고 합니다.\n\n{}\n\n기본 프로그램으로 열까요?", target))
+        .title("파일 열기")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom("열기".into(), "취소".into()))
+        .blocking_show();
+    if confirmed {
+        use tauri_plugin_opener::OpenerExt;
+        let _ = app.opener().open_path(target, None::<&str>);
+    }
 }
 
 #[tauri::command]
@@ -832,6 +867,16 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
+        .manage(DocDirs::default())
+        /* 문서 이미지. asset 프로토콜 대신 쓴다 — 열린 문서의 폴더 안
+           이미지만 내주고, 그 밖의 경로(특히 UNC)는 디스크·네트워크를
+           건드리기 전에 거절한다 (src/local_access.rs). */
+        .register_asynchronous_uri_scheme_protocol("mdimg", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            std::thread::spawn(move || {
+                responder.respond(local_access::serve_image(&app.state::<DocDirs>(), &request));
+            });
+        })
         .manage(PendingUpdate::default())
         .invoke_handler(tauri::generate_handler![
             ready,

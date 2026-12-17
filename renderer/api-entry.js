@@ -18,13 +18,15 @@ import { marked } from 'marked';
 import hljs from 'highlight.js';
 import DOMPurify from 'dompurify';
 
+import { resolveRef, isLocalRef } from './local-path.js';
+
 marked.setOptions({ gfm: true, breaks: false, pedantic: false });
 
 const MD_EXTS = new Set(['.md', '.markdown', '.mdown', '.mkd', '.mdtext', '.mdtxt']);
-const ABSOLUTE = /^(?:[a-z][a-z0-9+.-]*:|\/\/|#)/i;
 
 /* ----------------------------------------------------------- 경로 유틸
-   node:path 대신 쓰는 최소 구현. Windows 구분자와 ../ 를 다룬다. */
+   node:path 대신 쓰는 최소 구현. 문서 안 상대 경로를 펴는 규칙은
+   local-path.js 에 있다(남이 만든 문서의 UNC·절대 경로를 거른다). */
 
 const SEP = /[\\/]/;
 
@@ -39,26 +41,8 @@ function extname(p) {
   return i <= 0 ? '' : base.slice(i);
 }
 
-/** baseDir 기준 상대 경로를 절대 경로로 편다. */
-function resolvePath(baseDir, ref) {
-  const isUnc = /^\\\\/.test(baseDir);
-  const segments = String(baseDir).split(SEP).concat(String(ref).split(SEP));
-  const out = [];
-  for (const seg of segments) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') { out.pop(); continue; }
-    out.push(seg);
-  }
-  return (isUnc ? '\\\\' : '') + out.join('\\');
-}
-
-function resolveLocal(ref, baseDir) {
-  if (!ref || !baseDir || ABSOLUTE.test(ref)) return null;
-  let decoded = ref;
-  try { decoded = decodeURIComponent(ref); } catch {}
-  const [clean] = decoded.split('#');
-  return resolvePath(baseDir, clean);
-}
+/** 문서 이미지를 내주는 사용자 정의 프로토콜 (src-tauri/src/local_access.rs). */
+const IMAGE_PROTOCOL = 'mdimg';
 
 /** 제목 텍스트 -> 앵커 id (GitHub 규칙에 가깝게, 한글 유지) */
 function slugify(text, used) {
@@ -113,10 +97,15 @@ function render(markdown, baseDir) {
     toc.push({ id, text, level: Number(h.tagName[1]) });
   });
 
-  // Electron 은 file:// 을 그대로 썼지만, WebView2 에서는 asset 프로토콜을 거쳐야 한다
+  /* Electron 은 file:// 을 그대로 썼지만, WebView2 에서는 프로토콜을 거쳐야 한다.
+     이미지는 문서 폴더 안의 상대 경로만 받는다. 메인 쪽 mdimg 프로토콜도
+     열린 문서의 폴더 안인지 다시 확인하므로, 문서에 프로토콜 주소를 직접
+     써 넣어도 바깥 파일은 나오지 않는다. */
   root.querySelectorAll('img').forEach((img) => {
-    const abs = resolveLocal(img.getAttribute('src'), baseDir);
-    if (abs) img.setAttribute('src', convertFileSrc(abs));
+    const src = img.getAttribute('src');
+    const abs = resolveRef(src, baseDir, { contain: true });
+    if (abs) img.setAttribute('src', convertFileSrc(abs, IMAGE_PROTOCOL));
+    else if (isLocalRef(src)) img.removeAttribute('src');   // 문서 폴더 밖·UNC·절대 경로
     img.setAttribute('loading', 'lazy');
   });
 
@@ -129,10 +118,15 @@ function render(markdown, baseDir) {
       return;
     }
     if (/^(https?|mailto):/i.test(href)) { a.dataset.external = href; return; }
-    const abs = resolveLocal(href, baseDir);
-    if (!abs) return;
-    if (MD_EXTS.has(extname(abs).toLowerCase())) a.dataset.mdPath = abs;
-    else a.dataset.filePath = abs;
+    // 다른 .md 는 새 탭으로 연다 — ../ 로 위 폴더를 가리켜도 되지만 UNC·절대 경로는 안 된다
+    const md = resolveRef(href, baseDir, { contain: false });
+    if (md && MD_EXTS.has(extname(md).toLowerCase())) { a.dataset.mdPath = md; return; }
+    // 그 밖의 파일은 문서 폴더 안에 있을 때만, 메인이 확인을 받은 뒤 연다
+    const file = resolveRef(href, baseDir, { contain: true });
+    if (file) {
+      a.dataset.filePath = file;
+      a.dataset.fileBase = baseDir;
+    }
   });
 
   /* 할 일 목록은 읽기 화면에서 눌러 켤 수 있게 열어 둔다 (renderer.js 가
@@ -413,7 +407,9 @@ const tauriApi = {
 
   /* ---- 바깥으로 ---- */
   openExternal: (url) => invoke('open_external', { url }),
-  openLocal: (p) => invoke('open_local', { path: p }),
+  /** base 는 링크가 있던 문서의 폴더. 메인이 그 폴더 안인지, 여는 형식이
+      안전한지 확인하고 사용자에게 한 번 더 묻는다. */
+  openLocal: (p, base) => invoke('open_local', { path: p, base: base || '' }),
   reveal: (p) => invoke('reveal', { path: p || '' }),
 
   /* ---- 업데이트 ---- */
